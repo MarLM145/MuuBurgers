@@ -1,0 +1,66 @@
+rules_version = '2';
+
+// Muuu-Burgers — aislamiento por negocio (RF01), dos roles (RF02) y vista de cocina sin montos (RF17).
+// Cada usuario tiene un documento usuarios/{uid} = { negocioId, rol: 'ADMIN' | 'COCINERO' }.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function iniciada() { return request.auth != null; }
+    function perfil() { return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data; }
+    function tienePerfil() { return iniciada() && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid)); }
+    function delNegocio(nid) { return tienePerfil() && perfil().negocioId == nid; }
+    function esAdmin(nid) { return delNegocio(nid) && perfil().rol == 'ADMIN'; }
+    function esCocinero(nid) { return delNegocio(nid) && perfil().rol == 'COCINERO'; }
+    function soloCambia(campos) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(campos);
+    }
+
+    // Perfiles de usuario
+    match /usuarios/{uid} {
+      allow read: if iniciada() && request.auth.uid == uid;
+      allow create: if iniciada() && (
+        // El administrador crea su propio perfil junto con el negocio (mismo lote de escritura).
+        (request.auth.uid == uid
+          && request.resource.data.rol == 'ADMIN'
+          && getAfter(/databases/$(database)/documents/negocios/$(request.resource.data.negocioId)).data.adminUid == uid)
+        // ...y el perfil del cocinero en ese mismo lote.
+        || (request.resource.data.rol == 'COCINERO'
+          && getAfter(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.rol == 'ADMIN'
+          && getAfter(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.negocioId
+             == request.resource.data.negocioId)
+      );
+    }
+
+    match /negocios/{nid} {
+      allow read: if delNegocio(nid);
+      allow create: if iniciada() && request.resource.data.adminUid == request.auth.uid;
+      allow update: if esAdmin(nid);
+
+      // Catálogo: solo Administrador
+      match /productos/{id} {
+        allow read, write: if esAdmin(nid);
+      }
+
+      // Órdenes con montos: solo Administrador, nunca se borran
+      match /ordenes/{id} {
+        allow read, create: if esAdmin(nid);
+      }
+
+      // Folio diario: solo Administrador
+      match /contadores/{dia} {
+        allow read, write: if esAdmin(nid);
+      }
+
+      // Tickets de cocina (sin montos)
+      match /cocina/{id} {
+        allow read: if delNegocio(nid);
+        allow create: if esAdmin(nid);
+        allow update: if
+          (esAdmin(nid) && soloCambia(['estado']))
+          || (esCocinero(nid) && soloCambia(['estado'])
+              && request.resource.data.estado == 'LISTA'
+              && resource.data.estado == 'EN_PREPARACION');
+      }
+    }
+  }
+}
